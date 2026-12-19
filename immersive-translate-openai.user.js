@@ -45,7 +45,7 @@
     engine: 'google',             // 'openai' | 'google' | 'bing'; default to free & keyless Google
     apiBaseUrl: 'https://api.openai.com/v1', // full base incl. /v1; /chat/completions is appended
     apiKeys: '',                  // comma-separated; random rotation per request
-    model: 'gpt-4o-mini',
+    model: 'gpt-6-luna',
     targetLang: 'zh-TW',
     temperature: 0,
     systemPrompt: '',             // empty = built-in default; supports {{to}}
@@ -913,7 +913,7 @@
       hint: 'OpenAI-compatible base, including /v1 (e.g. http://localhost:8787/v1)' },
     { key: 'apiKeys', label: 'API Key(s)', type: 'password', openaiOnly: true,
       hint: 'Comma-separate multiple keys to rotate randomly' },
-    { key: 'model', label: 'Model', type: 'text', openaiOnly: true },
+    { key: 'model', label: 'Model', type: 'text', placeholder: 'gpt-6-luna', openaiOnly: true },
     { key: 'targetLang', label: 'Target language', type: 'text', hint: 'BCP-47 code, e.g. zh-TW, en, ja' },
     { key: 'temperature', label: 'Temperature', type: 'number', step: '0.1', min: '0', max: '2', openaiOnly: true },
     { key: 'batchSize', label: 'Batch size', type: 'number', min: '1', max: '50', openaiOnly: true,
@@ -1058,6 +1058,7 @@
       refreshButtonVisibility();  // hide on opted-out sites / already-target pages
       if (S().debug) {
         window.__imtxBtn = btn; // test hooks (debug only)
+        window.__imtxShadow = shadow;
         window.__imtxPriority = Scanner.priority;
       }
     }
@@ -1182,9 +1183,9 @@
       } else if (f.type === 'checkbox') {
         input = `<input type="checkbox" id="${id}"${value ? ' checked' : ''}>`;
       } else {
-        const extra = ['step', 'min', 'max']
+        const extra = ['step', 'min', 'max', 'placeholder']
           .filter((a) => f[a] !== undefined)
-          .map((a) => ` ${a}="${f[a]}"`)
+          .map((a) => ` ${a}="${escapeHtml(String(f[a]))}"`)
           .join('');
         input = `<input type="${f.type}" id="${id}" value="${escapeHtml(String(value ?? ''))}"${extra}>`;
       }

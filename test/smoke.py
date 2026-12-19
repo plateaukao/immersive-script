@@ -9,6 +9,7 @@ Prereqs running locally:
 Run:
     python3 test/smoke.py
 """
+import json
 import os
 import sys
 from playwright.sync_api import sync_playwright
@@ -33,7 +34,13 @@ with sync_playwright() as p:
     browser = p.chromium.launch()
     page = browser.new_page()
     logs = []
+    chat_payloads = []
     page.on('console', lambda m: logs.append(m.text))
+    page.on('request', lambda r: (
+        chat_payloads.append(json.loads(r.post_data))
+        if r.method == 'POST' and r.url.endswith('/chat/completions') and r.post_data
+        else None
+    ))
     page.goto(HARNESS)
 
     # --- button rests dimmed by default (harness idleDimOpacity=0.25), no interaction yet ---
@@ -51,6 +58,8 @@ with sync_playwright() as p:
     # 5 eligible units: the h1 heading plus t1-t4
     check('all 5 eligible units translated',
           len([t for t in texts if t.startswith('【譯】')]) == 5)
+    check('default OpenAI request uses gpt-6-luna',
+          len(chat_payloads) > 0 and all(p.get('model') == 'gpt-6-luna' for p in chat_payloads))
     check('translation text matches source (t1)',
           page.text_content('#t1 .imtx-translation') ==
           '【譯】The first English paragraph that is comfortably longer than the minimum text length threshold.')
@@ -104,6 +113,15 @@ with sync_playwright() as p:
     check('click at new position still toggles',
           page.evaluate("document.documentElement.classList.contains('imtx-hidden')"))
     page.mouse.click(640, 300)  # toggle back on
+
+    # --- settings UI: default model value and placeholder ---
+    page.evaluate("window.__imtxBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))")
+    check('settings model input has gpt-6-luna default and placeholder',
+          page.evaluate("""() => {
+              const el = window.__imtxShadow.querySelector('#f-model');
+              return el && el.value === 'gpt-6-luna' && el.placeholder === 'gpt-6-luna';
+          }"""))
+    page.evaluate("window.__imtxShadow.querySelector('#close').click()")
 
     # --- toggle off hides instantly, toggle on restores from DOM (no re-request) ---
     page.keyboard.press('Alt+KeyT')
