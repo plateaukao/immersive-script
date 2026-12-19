@@ -57,6 +57,7 @@ Settings of note:
 - **Translation engine** — `Google Translate` and `Microsoft Translator` are free and need no key; the OpenAI-only fields below (base URL, key, model, temperature, batch size, prompts) are hidden when one of them is selected. `OpenAI / compatible` needs an API key (or a local server URL).
 - **API Base URL** (OpenAI) — include the `/v1` (e.g. `https://api.openai.com/v1`, `http://localhost:1234/v1`). The script appends `/chat/completions`.
 - **API Key(s)** (OpenAI) — comma-separate several keys to rotate randomly per request.
+- **Temperature** (OpenAI) — empty by default, which omits `temperature` from the request so models that disallow custom temperatures (e.g. GPT-5 / reasoning models) use their default. Enter a number (e.g. `0`) if you want to send one explicitly.
 - **Batch size** (OpenAI) — paragraphs per request; set to `1` to disable batching entirely.
 - **Target language** — BCP-47 code; default `zh-TW`. When the target is Chinese, pages already in Chinese are skipped automatically. When a page's declared language (`<html lang>` or a content-language meta) shares its primary subtag with the target (e.g. an `en-GB` page with target `en`), the floating button is hidden — there's nothing to translate.
 - **Hide-button domains** — one hostname per line; the floating button is hidden on these sites (also toggleable from the userscript menu). The hotkey and menu commands still work.

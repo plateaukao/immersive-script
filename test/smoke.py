@@ -9,6 +9,7 @@ Prereqs running locally:
 Run:
     python3 test/smoke.py
 """
+import json
 import os
 import sys
 from playwright.sync_api import sync_playwright
@@ -33,7 +34,13 @@ with sync_playwright() as p:
     browser = p.chromium.launch()
     page = browser.new_page()
     logs = []
+    chat_payloads = []
     page.on('console', lambda m: logs.append(m.text))
+    page.on('request', lambda r: (
+        chat_payloads.append(json.loads(r.post_data))
+        if r.method == 'POST' and r.url.endswith('/chat/completions') and r.post_data
+        else None
+    ))
     page.goto(HARNESS)
 
     # --- button rests dimmed by default (harness idleDimOpacity=0.25), no interaction yet ---
@@ -51,6 +58,8 @@ with sync_playwright() as p:
     # 5 eligible units: the h1 heading plus t1-t4
     check('all 5 eligible units translated',
           len([t for t in texts if t.startswith('【譯】')]) == 5)
+    check('default OpenAI request omits temperature',
+          len(chat_payloads) > 0 and all('temperature' not in p for p in chat_payloads))
     check('translation text matches source (t1)',
           page.text_content('#t1 .imtx-translation') ==
           '【譯】The first English paragraph that is comfortably longer than the minimum text length threshold.')
@@ -104,6 +113,39 @@ with sync_playwright() as p:
     check('click at new position still toggles',
           page.evaluate("document.documentElement.classList.contains('imtx-hidden')"))
     page.mouse.click(640, 300)  # toggle back on
+
+    # --- settings UI: optional temperature and zero preservation ---
+    page.evaluate("window.__imtxBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))")
+    check('settings temperature input starts empty by default',
+          page.evaluate("window.__imtxShadow.querySelector('#f-temperature').value") == '')
+
+    before_zero = len(chat_payloads)
+    page.evaluate("""() => {
+        window.__imtxShadow.querySelector('#f-temperature').value = '0';
+        window.__imtxShadow.querySelector('#f-idleDimSeconds').value = '0';
+        window.__imtxShadow.querySelector('#test').click();
+    }""")
+    page.wait_for_function(
+        "window.__imtxShadow.querySelector('#test-result').classList.contains('ok')", timeout=10000)
+    saved_zero = page.evaluate("JSON.parse(window.__gmStore['imtx:settings'])")
+    check('saving temperature=0 and idleDimSeconds=0 preserves zero',
+          saved_zero.get('temperature') == 0 and saved_zero.get('idleDimSeconds') == 0)
+    check('explicit temperature=0 is sent in request payload',
+          len(chat_payloads) > before_zero and chat_payloads[-1].get('temperature') == 0)
+
+    before_clear = len(chat_payloads)
+    page.evaluate("""() => {
+        window.__imtxShadow.querySelector('#f-temperature').value = '';
+        window.__imtxShadow.querySelector('#test').click();
+    }""")
+    page.wait_for_function(
+        "window.__imtxShadow.querySelector('#test-result').classList.contains('ok')", timeout=10000)
+    saved_clear = page.evaluate("JSON.parse(window.__gmStore['imtx:settings'])")
+    check('clearing temperature saves null and omits temperature from payload',
+          saved_clear.get('temperature') is None and
+          len(chat_payloads) > before_clear and
+          'temperature' not in chat_payloads[-1])
+    page.evaluate("window.__imtxShadow.querySelector('#close').click()")
 
     # --- toggle off hides instantly, toggle on restores from DOM (no re-request) ---
     page.keyboard.press('Alt+KeyT')

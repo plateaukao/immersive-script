@@ -47,7 +47,7 @@
     apiKeys: '',                  // comma-separated; random rotation per request
     model: 'gpt-4o-mini',
     targetLang: 'zh-TW',
-    temperature: 0,
+    temperature: null,            // null/empty = omit from request (lets model use its default)
     systemPrompt: '',             // empty = built-in default; supports {{to}}
     userPromptTemplate: '',       // empty = built-in; single-paragraph requests only; {{to}}, {{text}}
     batchSize: 10,                // max segments per chat request (1 disables batching)
@@ -300,13 +300,23 @@
     return keys.length ? keys[Math.floor(Math.random() * keys.length)] : '';
   }
 
+  function parseOptionalNumber(v) {
+    if (v === null || v === undefined) return null;
+    if (typeof v === 'string' && v.trim() === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  }
+
   // One OpenAI-compatible chat completion. Returns the assistant message text.
   async function chat(messages) {
     const url = S().apiBaseUrl.replace(/\/+$/, '') + '/chat/completions';
     const key = pickKey();
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
-    const data = JSON.stringify({ model: S().model, temperature: S().temperature, stream: false, messages });
+    const body = { model: S().model, stream: false, messages };
+    const temp = parseOptionalNumber(S().temperature);
+    if (temp !== null) body.temperature = temp;
+    const data = JSON.stringify(body);
     log('request', url, messages);
     const res = await request({ method: 'POST', url, headers, data });
     let json = null;
@@ -915,7 +925,9 @@
       hint: 'Comma-separate multiple keys to rotate randomly' },
     { key: 'model', label: 'Model', type: 'text', openaiOnly: true },
     { key: 'targetLang', label: 'Target language', type: 'text', hint: 'BCP-47 code, e.g. zh-TW, en, ja' },
-    { key: 'temperature', label: 'Temperature', type: 'number', step: '0.1', min: '0', max: '2', openaiOnly: true },
+    { key: 'temperature', label: 'Temperature', type: 'number', step: '0.1', min: '0', max: '2', optional: true,
+      placeholder: 'Model default', openaiOnly: true,
+      hint: 'Leave empty to omit (recommended for GPT-5 / reasoning models)' },
     { key: 'batchSize', label: 'Batch size', type: 'number', min: '1', max: '50', openaiOnly: true,
       hint: 'Paragraphs per request; 1 disables batching' },
     { key: 'maxConcurrent', label: 'Max concurrent requests', type: 'number', min: '1', max: '8', openaiOnly: true,
@@ -1058,6 +1070,7 @@
       refreshButtonVisibility();  // hide on opted-out sites / already-target pages
       if (S().debug) {
         window.__imtxBtn = btn; // test hooks (debug only)
+        window.__imtxShadow = shadow;
         window.__imtxPriority = Scanner.priority;
       }
     }
@@ -1182,9 +1195,9 @@
       } else if (f.type === 'checkbox') {
         input = `<input type="checkbox" id="${id}"${value ? ' checked' : ''}>`;
       } else {
-        const extra = ['step', 'min', 'max']
+        const extra = ['step', 'min', 'max', 'placeholder']
           .filter((a) => f[a] !== undefined)
-          .map((a) => ` ${a}="${f[a]}"`)
+          .map((a) => ` ${a}="${escapeHtml(String(f[a]))}"`)
           .join('');
         input = `<input type="${f.type}" id="${id}" value="${escapeHtml(String(value ?? ''))}"${extra}>`;
       }
@@ -1202,8 +1215,15 @@
       for (const f of SETTING_FIELDS) {
         const el = panel.querySelector('#f-' + f.key);
         if (f.type === 'checkbox') patch[f.key] = el.checked;
-        else if (f.type === 'number') patch[f.key] = parseFloat(el.value) || DEFAULTS[f.key];
-        else if (f.list) {
+        else if (f.type === 'number') {
+          const raw = el.value.trim();
+          if (f.optional && raw === '') {
+            patch[f.key] = null;
+          } else {
+            const n = parseFloat(raw);
+            patch[f.key] = Number.isFinite(n) ? n : DEFAULTS[f.key];
+          }
+        } else if (f.list) {
           patch[f.key] = el.value.split('\n').map((s) => s.trim()).filter(Boolean);
         } else patch[f.key] = el.value;
       }
