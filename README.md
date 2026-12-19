@@ -14,7 +14,7 @@ Inspired by the open-source [Immersive Translate userscript](https://greasyfork.
 
 - Three engines in a dropdown — Google Translate and Microsoft Translator (both free, keyless) or any OpenAI-compatible endpoint (Chat Completions `/chat/completions` or Responses API `/responses`)
 - Bilingual display — original stays fully formatted, plain-text translation appears below it
-- Configurable OpenAI endpoint: API format (Chat Completions or Responses API), base URL, model, reasoning effort, API key(s), temperature, prompts (key-free engines need none of this)
+- Configurable OpenAI endpoint: base URL, model, reasoning effort, API key(s), temperature, prompts — automatically routes newer models (GPT-5.1+, GPT-6+, Codex, `*-pro`, or any model whose server points to `/v1/responses`) to the Responses API (key-free engines need none of this)
 - Lazy translation — only paragraphs near the viewport are translated (IntersectionObserver)
 - Dynamic content support — SPAs and infinite scroll handled via MutationObserver
 - Multi-paragraph batching (OpenAI) — up to 10 paragraphs per request using `%%N%%` markers, with automatic per-paragraph fallback if the model mangles the markers; the free engines translate one paragraph per request
@@ -54,10 +54,9 @@ Both are functionally identical and built from the same source (see [Build](#bui
 
 Settings of note:
 
-- **Translation engine** — `Google Translate` and `Microsoft Translator` are free and need no key; the OpenAI-only fields below (API format, base URL, key, model, reasoning effort, temperature, batch size, prompts) are hidden when one of them is selected. `OpenAI / compatible` needs an API key (or a local server URL).
-- **OpenAI API format** (OpenAI) — choose `Chat Completions (/chat/completions)` (default) or `Responses API (/responses)` for newer models (e.g. GPT-5, o3, o4-mini, Codex) and endpoints implementing `/v1/responses`. Requests use `store: false` so translations are not retained server-side.
-- **API Base URL** (OpenAI) — include the `/v1` (e.g. `https://api.openai.com/v1`, `http://localhost:1234/v1`). The script appends `/chat/completions` or `/responses` based on the selected API format.
-- **Reasoning effort** (OpenAI Responses API) — optional `reasoning.effort` for reasoning models (`none` for GPT-5.1+, `minimal` for GPT-5, `low`, `medium`, `high`). Leave as `Model default (omit)` for non-reasoning models.
+- **Translation engine** — `Google Translate` and `Microsoft Translator` are free and need no key; the OpenAI-only fields below (base URL, key, model, reasoning effort, temperature, batch size, prompts) are hidden when one of them is selected. `OpenAI / compatible` needs an API key (or a local server URL).
+- **API Base URL** (OpenAI) — include the `/v1` (e.g. `https://api.openai.com/v1`, `http://localhost:1234/v1`). The script automatically picks `/chat/completions` vs `/responses`: post-GPT-5 (`gpt-5.1+`, `gpt-6+`), Codex, and `*-pro` models on `api.openai.com` go straight to `/responses` (`store: false`), and any other model whose server rejects `/chat/completions` in favor of `/v1/responses` automatically falls back to `/responses` and is remembered for future requests.
+- **Reasoning effort** (OpenAI) — optional reasoning effort (`none` for GPT-5.1+, `minimal` for GPT-5, `low`, `medium`, `high`). Leave as `Model default (omit)` for non-reasoning models; automatically omitted if a model rejects it with HTTP 400.
 - **Temperature** (OpenAI) — leave blank to omit; automatically omitted when a non-`none` reasoning effort is set or if a model returns HTTP 400 rejecting `temperature`.
 - **API Key(s)** (OpenAI) — comma-separate several keys to rotate randomly per request.
 - **Batch size** (OpenAI) — paragraphs per request; set to `1` to disable batching entirely.
@@ -97,9 +96,10 @@ node test/mock-server.mjs            # http://localhost:8787/v1
 The mock supports both OpenAI Chat Completions (`/v1/chat/completions`) and Responses API (`/v1/responses`), so set **Translation engine** to `OpenAI / compatible`, API Base URL to `http://localhost:8787/v1`, and key to `test`. The mock echoes each segment back as `【譯】<original>`. (The Google and Microsoft engines call their real public endpoints — test those against live pages, not the mock.) Failure modes:
 
 ```bash
-MODE=mismatch node test/mock-server.mjs   # drops a %%N%% marker → exercises per-paragraph fallback
-MODE=notemp   node test/mock-server.mjs   # 400 if temperature is sent → exercises auto-retry without temperature
-MODE=429      node test/mock-server.mjs   # rate limit + Retry-After handling
+MODE=mismatch node test/mock-server.mjs        # drops a %%N%% marker → exercises per-paragraph fallback
+MODE=notemp   node test/mock-server.mjs        # 400 if temperature is sent → exercises auto-retry without temperature
+MODE=responses-only node test/mock-server.mjs  # /chat/completions 404 → exercises auto-fallback to /v1/responses
+MODE=429      node test/mock-server.mjs        # rate limit + Retry-After handling
 MODE=500      node test/mock-server.mjs   # retries then per-paragraph error state
 MODE=slow     node test/mock-server.mjs   # 3s latency → spinner & concurrency cap visible
 MODE=badkey   node test/mock-server.mjs   # 401 unless key is exactly "test" → paused queue + toast

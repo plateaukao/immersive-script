@@ -5,6 +5,7 @@
 //   node test/mock-server.mjs                 # normal mode, port 8787
 //   MODE=mismatch node test/mock-server.mjs   # drop one %%N%% marker (exercise fallback)
 //   MODE=notemp node test/mock-server.mjs     # 400 if request includes temperature (or model="mock-no-temp")
+//   MODE=responses-only node test/mock-server.mjs # /chat/completions returns 404 pointing to /v1/responses (or model="mock-responses-only")
 //   MODE=429 node test/mock-server.mjs        # always rate-limited
 //   MODE=500 node test/mock-server.mjs        # always server error
 //   MODE=slow node test/mock-server.mjs       # 3s delay per request (spinner/concurrency)
@@ -122,6 +123,11 @@ const server = http.createServer((req, res) => {
       payload = JSON.parse(body);
     } catch {
       return reply(res, 400, { error: { message: 'invalid JSON body' } });
+    }
+    if (isChat && (MODE === 'responses-only' || payload.model === 'mock-responses-only')) {
+      return reply(res, 404, {
+        error: { message: 'This model is only supported in v1/responses and not in v1/chat/completions.' },
+      });
     }
     if ((MODE === 'notemp' || payload.model === 'mock-no-temp') && 'temperature' in payload) {
       return reply(res, 400, {

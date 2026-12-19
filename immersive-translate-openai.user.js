@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/plateaukao/immersive-script/issues
 // @updateURL    https://github.com/plateaukao/immersive-script/raw/refs/heads/main/immersive-translate-openai.user.js
 // @downloadURL  https://github.com/plateaukao/immersive-script/raw/refs/heads/main/immersive-translate-openai.user.js
-// @version      0.7.0
+// @version      0.7.1
 // @description  Bilingual immersive web page translation via Google Translate, Microsoft Translator (both free, no key), the OpenAI API, or any OpenAI-compatible server
 // @author       Daniel Kao
 // @match        *://*/*
@@ -43,11 +43,11 @@
   const DEFAULTS = {
     schemaVersion: 1,
     engine: 'google',             // 'openai' | 'google' | 'bing'; default to free & keyless Google
-    openaiApi: 'chat',            // 'chat' (/chat/completions) | 'responses' (/responses)
-    apiBaseUrl: 'https://api.openai.com/v1', // full base incl. /v1; /chat/completions or /responses is appended
+    apiBaseUrl: 'https://api.openai.com/v1', // full base incl. /v1; /chat/completions or /responses is chosen automatically
     apiKeys: '',                  // comma-separated; random rotation per request
     model: 'gpt-4o-mini',
-    reasoningEffort: '',          // Responses API: '' (model default) | 'none' | 'minimal' | 'low' | 'medium' | 'high'
+    reasoningEffort: '',          // optional: '' (model default) | 'none' | 'minimal' | 'low' | 'medium' | 'high'
+    responsesApiModels: [],       // learned base|model entries that require /v1/responses
     targetLang: 'zh-TW',
     temperature: 0,
     systemPrompt: '',             // empty = built-in default; supports {{to}}
@@ -92,12 +92,6 @@
     { value: 'openai', label: 'OpenAI / compatible (needs API key)' },
     { value: 'google', label: 'Google Translate (free, no key)' },
     { value: 'bing', label: 'Microsoft Translator (free, no key)' },
-  ];
-
-  // OpenAI API endpoint format: Chat Completions (classic) or Responses API (newer models).
-  const OPENAI_API_OPTIONS = [
-    { value: 'chat', label: 'Chat Completions (/chat/completions)' },
-    { value: 'responses', label: 'Responses API (/responses)' },
   ];
 
   const REASONING_EFFORT_OPTIONS = [
@@ -238,7 +232,7 @@
     const map = new Map();
     return {
       key(text) {
-        const variant = S().engine === 'openai' ? `${S().openaiApi}|${S().reasoningEffort}` : '';
+        const variant = S().engine === 'openai' ? S().reasoningEffort : '';
         return `${S().engine}|${variant}|${S().targetLang}|${S().model}|${text}`;
       },
       get(text) {
@@ -318,29 +312,80 @@
     return keys.length ? keys[Math.floor(Math.random() * keys.length)] : '';
   }
 
-  // Models that rejected `temperature` with HTTP 400 during this session,
-  // keyed by baseUrl|apiFormat|model so subsequent batches omit temperature.
+  // Models that rejected `temperature` or `reasoning` with HTTP 400 during this
+  // session, keyed by baseUrl|api|model so subsequent batches omit them upfront.
   const noTempModels = new Set();
+  const noReasoningModels = new Set();
 
-  function openaiUrl(path) {
-    const base = S().apiBaseUrl.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/, '');
-    return base + path;
+  function normalizedOpenAiBase() {
+    return S().apiBaseUrl.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/, '');
   }
 
-  function shouldSendTemperature() {
+  function openaiUrl(path) {
+    return normalizedOpenAiBase() + path;
+  }
+
+  function isOfficialOpenAiBase(base) {
+    return /^https?:\/\/api\.openai\.com(\/|$)/i.test(base);
+  }
+
+  // Matches GPT models strictly newer than gpt-5.0 (gpt-5.1+, gpt-6*, …),
+  // plus codex and pro/deep-research models that target /v1/responses directly.
+  function isResponsesFirstModel(model) {
+    const m = String(model || '').trim().toLowerCase();
+    const gpt = /^gpt-(\d+)(?:\.(\d+))?(?:$|[^0-9])/.exec(m);
+    if (gpt) {
+      const major = parseInt(gpt[1], 10);
+      const minor = gpt[2] ? parseInt(gpt[2], 10) : 0;
+      if (major > 5 || (major === 5 && minor > 0)) return true;
+    }
+    return /(?:^|-)codex(?:$|[-.])|-(?:pro|deep-research)(?:$|[-.])/.test(m);
+  }
+
+  function responsesModelKey() {
+    return `${normalizedOpenAiBase()}|${String(S().model || '').trim()}`;
+  }
+
+  function shouldUseResponsesApi() {
+    const rawBase = S().apiBaseUrl.replace(/\/+$/, '');
+    if (rawBase.endsWith('/responses')) return true;
+    if (rawBase.endsWith('/chat/completions')) return false;
+    if ((S().responsesApiModels || []).includes(responsesModelKey())) return true;
+    return isOfficialOpenAiBase(rawBase) && isResponsesFirstModel(S().model);
+  }
+
+  function rememberResponsesModel() {
+    const key = responsesModelKey();
+    const list = (S().responsesApiModels || []).slice();
+    if (!list.includes(key)) {
+      list.push(key);
+      Store.save({ responsesApiModels: list });
+    }
+  }
+
+  function isResponsesRequiredError(status, msg) {
+    if (status !== 400 && status !== 404 && status !== 405 && status !== 422) return false;
+    if (/\/responses\b|responses\s+api/i.test(msg)) return true;
+    return status === 404 && /not a chat model|no route|not found|unknown.*endpoint/i.test(msg);
+  }
+
+  function shouldSendTemperature(useResponses) {
     const t = S().temperature;
     if (t === '' || t === null || t === undefined) return false;
     if (!Number.isFinite(Number(t))) return false;
     // Reasoning models reject temperature whenever reasoning effort is active.
-    if (S().openaiApi === 'responses' && S().reasoningEffort && S().reasoningEffort !== 'none') {
-      return false;
-    }
-    return !noTempModels.has(`${S().apiBaseUrl}|${S().openaiApi}|${S().model}`);
+    if (S().reasoningEffort && S().reasoningEffort !== 'none') return false;
+    return !noTempModels.has(`${normalizedOpenAiBase()}|${useResponses ? 'responses' : 'chat'}|${S().model}`);
   }
 
-  function isUnsupportedTempError(status, msg) {
-    return status === 400 && /temperature/i.test(msg) &&
-      /unsupported|not supported|cannot be used|invalid/i.test(msg);
+  function shouldSendReasoning(useResponses) {
+    if (!S().reasoningEffort) return false;
+    return !noReasoningModels.has(`${normalizedOpenAiBase()}|${useResponses ? 'responses' : 'chat'}|${S().model}`);
+  }
+
+  function isUnsupportedParamError(status, msg, paramRe) {
+    return status === 400 && paramRe.test(msg) &&
+      /unsupported|not supported|cannot be used|invalid|unknown/i.test(msg);
   }
 
   // Extract assistant output text from an OpenAI Responses API JSON payload.
@@ -374,15 +419,18 @@
   }
 
   // One OpenAI-compatible request via either Chat Completions (/chat/completions)
-  // or Responses API (/responses). Returns the assistant reply text.
-  async function openaiRequest(messages, omitTemp) {
-    const useResponses = S().openaiApi === 'responses';
+  // or Responses API (/responses), chosen automatically by model / learned cache
+  // with runtime fallback if /chat/completions points to /v1/responses.
+  async function openaiRequest(messages, opts = {}) {
+    const useResponses = opts.useResponses !== undefined ? opts.useResponses : shouldUseResponsesApi();
+    const apiTag = useResponses ? 'responses' : 'chat';
     const url = openaiUrl(useResponses ? '/responses' : '/chat/completions');
     const key = pickKey();
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
 
-    const sendTemp = !omitTemp && shouldSendTemperature();
+    const sendTemp = !opts.omitTemp && shouldSendTemperature(useResponses);
+    const sendReasoning = !opts.omitReasoning && shouldSendReasoning(useResponses);
     let body;
     if (useResponses) {
       const sys = messages.find((m) => m.role === 'system');
@@ -394,10 +442,11 @@
         store: false,
       };
       if (sys && sys.content) body.instructions = sys.content;
-      if (S().reasoningEffort) body.reasoning = { effort: S().reasoningEffort };
+      if (sendReasoning) body.reasoning = { effort: S().reasoningEffort };
       if (sendTemp) body.temperature = Number(S().temperature);
     } else {
       body = { model: S().model, stream: false, messages };
+      if (sendReasoning) body.reasoning_effort = S().reasoningEffort;
       if (sendTemp) body.temperature = Number(S().temperature);
     }
 
@@ -412,7 +461,10 @@
           throw new ApiError('server', 200, String(emsg));
         }
         const content = extractResponsesText(json);
-        if (typeof content === 'string') return content;
+        if (typeof content === 'string') {
+          if (opts.rememberOnSuccess) rememberResponsesModel();
+          return content;
+        }
         const refusal = extractResponsesRefusal(json);
         if (refusal) throw new ApiError('parse', 200, 'refusal: ' + refusal.slice(0, 300));
         if (json && json.status === 'incomplete' && json.incomplete_details && json.incomplete_details.reason) {
@@ -427,12 +479,29 @@
     }
     const msg = (json && json.error && json.error.message) ||
       String(res.responseText).slice(0, 300) || ('HTTP ' + res.status);
+    // Automatic endpoint fallback: if /chat/completions says this model requires
+    // /v1/responses (or is missing), retry on /responses and remember on success.
+    if (!useResponses && !opts.switchedApi && isResponsesRequiredError(res.status, msg)) {
+      log('switching to /responses for model', S().model);
+      return openaiRequest(messages, { ...opts, useResponses: true, switchedApi: true, rememberOnSuccess: true });
+    }
+    // If a heuristic routed to /responses on a server that lacks /responses, try /chat/completions.
+    if (useResponses && !opts.switchedApi && res.status === 404 && !S().apiBaseUrl.replace(/\/+$/, '').endsWith('/responses')) {
+      log('falling back to /chat/completions for model', S().model);
+      return openaiRequest(messages, { ...opts, useResponses: false, switchedApi: true });
+    }
     // Reasoning models (e.g. gpt-5, o3, o4-mini) reject temperature with 400.
     // Remember for this model and retry once without temperature.
-    if (sendTemp && isUnsupportedTempError(res.status, msg)) {
-      noTempModels.add(`${S().apiBaseUrl}|${S().openaiApi}|${S().model}`);
+    if (sendTemp && isUnsupportedParamError(res.status, msg, /temperature/i)) {
+      noTempModels.add(`${normalizedOpenAiBase()}|${apiTag}|${S().model}`);
       log('retrying without temperature for model', S().model);
-      return openaiRequest(messages, true);
+      return openaiRequest(messages, { ...opts, omitTemp: true });
+    }
+    // Non-reasoning models reject reasoning / reasoning_effort with 400.
+    if (sendReasoning && isUnsupportedParamError(res.status, msg, /reasoning/i)) {
+      noReasoningModels.add(`${normalizedOpenAiBase()}|${apiTag}|${S().model}`);
+      log('retrying without reasoning effort for model', S().model);
+      return openaiRequest(messages, { ...opts, omitReasoning: true });
     }
     throw httpError(res, msg, true);
   }
@@ -1021,19 +1090,16 @@
 
   // Fields marked openaiOnly are hidden unless the OpenAI engine is selected
   // (Google/Microsoft are keyless and have no model/prompt/batch knobs).
-  // Fields marked responsesOnly are further restricted to OpenAI Responses API.
   const SETTING_FIELDS = [
     { key: 'engine', label: 'Translation engine', type: 'select', options: ENGINE_OPTIONS,
       hint: 'Google and Microsoft are free and need no key. OpenAI needs an API key (or a compatible server URL).' },
-    { key: 'openaiApi', label: 'OpenAI API format', type: 'select', options: OPENAI_API_OPTIONS, openaiOnly: true,
-      hint: 'Use Responses API for newer models (e.g. GPT-5, o3, o4-mini, Codex) or endpoints supporting /v1/responses.' },
     { key: 'apiBaseUrl', label: 'API Base URL', type: 'text', openaiOnly: true,
-      hint: 'OpenAI-compatible base, including /v1 (e.g. https://api.openai.com/v1, http://localhost:8787/v1)' },
+      hint: 'OpenAI-compatible base, including /v1 (e.g. https://api.openai.com/v1, http://localhost:8787/v1); /chat/completions vs /responses is auto-detected.' },
     { key: 'apiKeys', label: 'API Key(s)', type: 'password', openaiOnly: true,
       hint: 'Comma-separate multiple keys to rotate randomly' },
     { key: 'model', label: 'Model', type: 'text', openaiOnly: true },
     { key: 'reasoningEffort', label: 'Reasoning effort', type: 'select', options: REASONING_EFFORT_OPTIONS,
-      openaiOnly: true, responsesOnly: true,
+      openaiOnly: true,
       hint: 'Optional, for reasoning models. Leave as "Model default" for non-reasoning models.' },
     { key: 'targetLang', label: 'Target language', type: 'text', hint: 'BCP-47 code, e.g. zh-TW, en, ja' },
     { key: 'temperature', label: 'Temperature', type: 'number', step: '0.1', min: '0', max: '2', openaiOnly: true, optional: true,
@@ -1111,6 +1177,7 @@
       .field select, .field textarea {
         width: 100%; padding: 6px 8px; border: 1px solid #ccc; border-radius: 5px;
         font-size: 13px; background: #fff; color: #222;
+        user-select: text; -webkit-user-select: text;
       }
       .field textarea { min-height: 52px; resize: vertical; }
       .row { display: flex; gap: 10px; margin-top: 16px; align-items: center; }
@@ -1140,7 +1207,10 @@
       host.className = 'imtx-root';
       // Inline styles beat page rules like `div { display: none }`
       host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;display:block;z-index:2147483647;';
-      shadow = host.attachShadow({ mode: 'closed' });
+      // Open shadow root keeps CSS isolation while letting browsers, password
+      // managers, and keyboard extensions (e.g. Vimium) see the focused <input>
+      // via shadowRoot.activeElement / event.composedPath().
+      shadow = host.attachShadow({ mode: 'open' });
 
       const style = document.createElement('style');
       style.textContent = CSS;
@@ -1355,26 +1425,41 @@
             <span class="test-result" id="test-result"></span>
           </div>
         </div>`;
-      overlay.addEventListener('click', (e) => {
-        if (e.target === overlay) closeSettings();
+      let downOnOverlay = false;
+      overlay.addEventListener('mousedown', (e) => {
+        downOnOverlay = e.target === overlay;
       });
+      overlay.addEventListener('click', (e) => {
+        if (downOnOverlay && e.target === overlay) closeSettings();
+        downOnOverlay = false;
+      });
+      // Keep keyboard, IME, clipboard, pointer, and focus events inside the modal
+      // so host-page shortcut handlers (e.g. GitHub, YouTube, X, Vimium) don't
+      // swallow keystrokes or steal focus when e.target retargets to .imtx-root.
+      [
+        'keydown', 'keypress', 'keyup',
+        'beforeinput', 'input',
+        'compositionstart', 'compositionupdate', 'compositionend',
+        'paste', 'copy', 'cut',
+        'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'click',
+        'focusin', 'focusout',
+      ].forEach((ev) => overlay.addEventListener(ev, (e) => {
+        if (ev === 'keydown' && e.key === 'Escape') closeSettings();
+        e.stopPropagation();
+      }));
       panel = overlay;
       shadow.appendChild(overlay);
 
-      // OpenAI-only fields (key, model, prompts, …) show only for the OpenAI engine;
-      // Responses-only fields (reasoning effort) further require the Responses API format.
+      // OpenAI-only fields (key, model, prompts, …) show only for the OpenAI engine.
       const engineSelect = overlay.querySelector('#f-engine');
-      const apiSelect = overlay.querySelector('#f-openaiApi');
       const applyEngineVisibility = () => {
         const isOpenAI = engineSelect.value === 'openai';
-        const isResponses = isOpenAI && apiSelect.value === 'responses';
         SETTING_FIELDS.forEach((f) => {
           const wrap = f.openaiOnly && overlay.querySelector(`.field[data-key="${f.key}"]`);
-          if (wrap) wrap.style.display = (f.responsesOnly ? isResponses : isOpenAI) ? '' : 'none';
+          if (wrap) wrap.style.display = isOpenAI ? '' : 'none';
         });
       };
       engineSelect.addEventListener('change', applyEngineVisibility);
-      apiSelect.addEventListener('change', applyEngineVisibility);
       applyEngineVisibility();
 
       overlay.querySelector('#close').addEventListener('click', closeSettings);
@@ -1419,6 +1504,7 @@
     return {
       mount,
       openSettings,
+      isOpen: () => !!panel,
       toast,
       refreshButtonVisibility,
       setButtonOn(on) { btn.classList.toggle('on', on); },
@@ -1444,7 +1530,8 @@
 
   function installHotkey() {
     window.addEventListener('keydown', (e) => {
-      const t = e.target;
+      if (UI.isOpen()) return;
+      const t = (e.composedPath && e.composedPath()[0]) || e.target;
       if (t && (t.isContentEditable ||
           ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName))) return;
       const hk = parseHotkey(S().hotkey);

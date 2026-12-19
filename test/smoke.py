@@ -186,43 +186,44 @@ with sync_playwright() as p:
           page.text_content('#nested .imtx-translation') ==
           '【譯】Real sentence with a span that hides a tracker inside it, long enough to translate.')
 
-    # --- OpenAI Responses API (/v1/responses) with reasoning.effort ---
+    # --- OpenAI Responses API: auto-detected via /chat/completions -> /responses fallback + learned cache ---
     api_reqs = []
     def on_request(req):
         if 'localhost:8787' in req.url and req.method == 'POST':
             api_reqs.append((req.url, json.loads(req.post_data or '{}')))
     page.on('request', on_request)
 
-    resp_cfg = quote(json.dumps({
-        'openaiApi': 'responses',
-        'model': 'gpt-5-mini',
+    auto_cfg = quote(json.dumps({
+        'model': 'mock-responses-only',
         'reasoningEffort': 'minimal',
     }))
-    page.goto(f'{HARNESS}?settings={resp_cfg}')
+    page.goto(f'{HARNESS}?settings={auto_cfg}')
     page.keyboard.press('Alt+KeyT')
     page.wait_for_function(
         "document.querySelectorAll('[data-imtx-state=done]').length >= 5", timeout=15000)
 
     resp_texts = page.eval_on_selector_all(
         '.imtx-translation', 'els => els.map(e => e.textContent)')
-    check('responses API translates all 5 eligible units',
+    resp_reqs = [(u, b) for u, b in api_reqs if u.endswith('/v1/responses')]
+    check('auto-detected responses API translates all 5 eligible units',
           len([t for t in resp_texts if t.startswith('【譯】')]) == 5)
-    check('responses API hits /v1/responses endpoint',
-          bool(api_reqs) and all(u.endswith('/v1/responses') for u, _ in api_reqs))
+    check('auto-detected responses API falls back to /v1/responses and persists model',
+          bool(resp_reqs) and
+          'http://localhost:8787/v1|mock-responses-only' in
+          json.loads(page.evaluate("window.__gmStore['imtx:settings']")).get('responsesApiModels', []))
     check('responses API sends instructions, input, store:false, reasoning.effort, no temperature',
-          bool(api_reqs) and all(
+          bool(resp_reqs) and all(
               isinstance(b.get('instructions'), str) and b['instructions'] and
               isinstance(b.get('input'), str) and b['input'] and
               b.get('store') is False and
               b.get('reasoning') == {'effort': 'minimal'} and
               'temperature' not in b
-              for _, b in api_reqs
+              for _, b in resp_reqs
           ))
 
-    # --- Responses API: URL normalization + 400 unsupported-temperature auto-retry ---
+    # --- Responses API: explicit /v1/responses URL normalization + 400 unsupported-temperature auto-retry ---
     api_reqs.clear()
     notemp_cfg = quote(json.dumps({
-        'openaiApi': 'responses',
         'apiBaseUrl': 'http://localhost:8787/v1/responses',
         'model': 'mock-no-temp',
     }))
@@ -237,6 +238,22 @@ with sync_playwright() as p:
           len(api_reqs) >= 2 and
           'temperature' in api_reqs[0][1] and
           all('temperature' not in b for _, b in api_reqs[1:]))
+
+    # --- Settings dialog input works even when host page intercepts non-INPUT keydowns ---
+    page.evaluate("""() => {
+        document.addEventListener('keydown', (e) => {
+            if (e.target && e.target.tagName !== 'INPUT') e.preventDefault();
+        });
+        window.__imtxBtn.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    }""")
+    model_input = page.locator('.imtx-root >> #f-model')
+    model_input.wait_for(state='visible', timeout=5000)
+    model_input.fill('')
+    model_input.click()
+    page.keyboard.type('gpt-5.4')
+    check('settings text input accepts typing despite host-page keydown interceptor',
+          model_input.input_value() == 'gpt-5.4')
+    page.locator('.imtx-root >> #close').click()
 
     browser.close()
 
