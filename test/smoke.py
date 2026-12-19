@@ -9,8 +9,10 @@ Prereqs running locally:
 Run:
     python3 test/smoke.py
 """
+import json
 import os
 import sys
+from urllib.parse import quote
 from playwright.sync_api import sync_playwright
 
 # Defaults to the readable build; set IMTX_HARNESS to point at the minified
@@ -183,6 +185,58 @@ with sync_playwright() as p:
     check('nested script inside an inline span is stripped, words kept',
           page.text_content('#nested .imtx-translation') ==
           '【譯】Real sentence with a span that hides a tracker inside it, long enough to translate.')
+
+    # --- OpenAI Responses API (/v1/responses) with reasoning.effort ---
+    api_reqs = []
+    def on_request(req):
+        if 'localhost:8787' in req.url and req.method == 'POST':
+            api_reqs.append((req.url, json.loads(req.post_data or '{}')))
+    page.on('request', on_request)
+
+    resp_cfg = quote(json.dumps({
+        'openaiApi': 'responses',
+        'model': 'gpt-5-mini',
+        'reasoningEffort': 'minimal',
+    }))
+    page.goto(f'{HARNESS}?settings={resp_cfg}')
+    page.keyboard.press('Alt+KeyT')
+    page.wait_for_function(
+        "document.querySelectorAll('[data-imtx-state=done]').length >= 5", timeout=15000)
+
+    resp_texts = page.eval_on_selector_all(
+        '.imtx-translation', 'els => els.map(e => e.textContent)')
+    check('responses API translates all 5 eligible units',
+          len([t for t in resp_texts if t.startswith('【譯】')]) == 5)
+    check('responses API hits /v1/responses endpoint',
+          bool(api_reqs) and all(u.endswith('/v1/responses') for u, _ in api_reqs))
+    check('responses API sends instructions, input, store:false, reasoning.effort, no temperature',
+          bool(api_reqs) and all(
+              isinstance(b.get('instructions'), str) and b['instructions'] and
+              isinstance(b.get('input'), str) and b['input'] and
+              b.get('store') is False and
+              b.get('reasoning') == {'effort': 'minimal'} and
+              'temperature' not in b
+              for _, b in api_reqs
+          ))
+
+    # --- Responses API: URL normalization + 400 unsupported-temperature auto-retry ---
+    api_reqs.clear()
+    notemp_cfg = quote(json.dumps({
+        'openaiApi': 'responses',
+        'apiBaseUrl': 'http://localhost:8787/v1/responses',
+        'model': 'mock-no-temp',
+    }))
+    page.goto(f'{HARNESS}?settings={notemp_cfg}')
+    page.keyboard.press('Alt+KeyT')
+    page.wait_for_function(
+        "document.querySelectorAll('[data-imtx-state=done]').length >= 5", timeout=15000)
+
+    check('responses API normalizes /v1/responses base URL without duplicating path',
+          bool(api_reqs) and all(u == 'http://localhost:8787/v1/responses' for u, _ in api_reqs))
+    check('responses API retries without temperature after 400 unsupported-parameter',
+          len(api_reqs) >= 2 and
+          'temperature' in api_reqs[0][1] and
+          all('temperature' not in b for _, b in api_reqs[1:]))
 
     browser.close()
 

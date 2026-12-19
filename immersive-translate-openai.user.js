@@ -5,7 +5,7 @@
 // @supportURL   https://github.com/plateaukao/immersive-script/issues
 // @updateURL    https://github.com/plateaukao/immersive-script/raw/refs/heads/main/immersive-translate-openai.user.js
 // @downloadURL  https://github.com/plateaukao/immersive-script/raw/refs/heads/main/immersive-translate-openai.user.js
-// @version      0.6.2
+// @version      0.7.0
 // @description  Bilingual immersive web page translation via Google Translate, Microsoft Translator (both free, no key), the OpenAI API, or any OpenAI-compatible server
 // @author       Daniel Kao
 // @match        *://*/*
@@ -43,9 +43,11 @@
   const DEFAULTS = {
     schemaVersion: 1,
     engine: 'google',             // 'openai' | 'google' | 'bing'; default to free & keyless Google
-    apiBaseUrl: 'https://api.openai.com/v1', // full base incl. /v1; /chat/completions is appended
+    openaiApi: 'chat',            // 'chat' (/chat/completions) | 'responses' (/responses)
+    apiBaseUrl: 'https://api.openai.com/v1', // full base incl. /v1; /chat/completions or /responses is appended
     apiKeys: '',                  // comma-separated; random rotation per request
     model: 'gpt-4o-mini',
+    reasoningEffort: '',          // Responses API: '' (model default) | 'none' | 'minimal' | 'low' | 'medium' | 'high'
     targetLang: 'zh-TW',
     temperature: 0,
     systemPrompt: '',             // empty = built-in default; supports {{to}}
@@ -90,6 +92,21 @@
     { value: 'openai', label: 'OpenAI / compatible (needs API key)' },
     { value: 'google', label: 'Google Translate (free, no key)' },
     { value: 'bing', label: 'Microsoft Translator (free, no key)' },
+  ];
+
+  // OpenAI API endpoint format: Chat Completions (classic) or Responses API (newer models).
+  const OPENAI_API_OPTIONS = [
+    { value: 'chat', label: 'Chat Completions (/chat/completions)' },
+    { value: 'responses', label: 'Responses API (/responses)' },
+  ];
+
+  const REASONING_EFFORT_OPTIONS = [
+    { value: '', label: 'Model default (omit)' },
+    { value: 'none', label: 'none (fastest, GPT-5.1+)' },
+    { value: 'minimal', label: 'minimal (fastest, GPT-5)' },
+    { value: 'low', label: 'low' },
+    { value: 'medium', label: 'medium' },
+    { value: 'high', label: 'high' },
   ];
 
   // Free engines want non-BCP-47 codes for Chinese (Bing by script, Google by
@@ -221,7 +238,8 @@
     const map = new Map();
     return {
       key(text) {
-        return `${S().engine}|${S().targetLang}|${S().model}|${text}`;
+        const variant = S().engine === 'openai' ? `${S().openaiApi}|${S().reasoningEffort}` : '';
+        return `${S().engine}|${variant}|${S().targetLang}|${S().model}|${text}`;
       },
       get(text) {
         return map.get(this.key(text));
@@ -300,18 +318,108 @@
     return keys.length ? keys[Math.floor(Math.random() * keys.length)] : '';
   }
 
-  // One OpenAI-compatible chat completion. Returns the assistant message text.
-  async function chat(messages) {
-    const url = S().apiBaseUrl.replace(/\/+$/, '') + '/chat/completions';
+  // Models that rejected `temperature` with HTTP 400 during this session,
+  // keyed by baseUrl|apiFormat|model so subsequent batches omit temperature.
+  const noTempModels = new Set();
+
+  function openaiUrl(path) {
+    const base = S().apiBaseUrl.replace(/\/+$/, '').replace(/\/(?:chat\/completions|responses)$/, '');
+    return base + path;
+  }
+
+  function shouldSendTemperature() {
+    const t = S().temperature;
+    if (t === '' || t === null || t === undefined) return false;
+    if (!Number.isFinite(Number(t))) return false;
+    // Reasoning models reject temperature whenever reasoning effort is active.
+    if (S().openaiApi === 'responses' && S().reasoningEffort && S().reasoningEffort !== 'none') {
+      return false;
+    }
+    return !noTempModels.has(`${S().apiBaseUrl}|${S().openaiApi}|${S().model}`);
+  }
+
+  function isUnsupportedTempError(status, msg) {
+    return status === 400 && /temperature/i.test(msg) &&
+      /unsupported|not supported|cannot be used|invalid/i.test(msg);
+  }
+
+  // Extract assistant output text from an OpenAI Responses API JSON payload.
+  function extractResponsesText(json) {
+    if (!json || typeof json !== 'object') return null;
+    if (Array.isArray(json.output)) {
+      const texts = [];
+      for (const item of json.output) {
+        if (!item || item.type !== 'message' || !Array.isArray(item.content)) continue;
+        for (const part of item.content) {
+          if (part && part.type === 'output_text' && typeof part.text === 'string') {
+            texts.push(part.text);
+          }
+        }
+      }
+      if (texts.length) return texts.join('');
+    }
+    if (typeof json.output_text === 'string') return json.output_text;
+    return null;
+  }
+
+  function extractResponsesRefusal(json) {
+    if (!json || !Array.isArray(json.output)) return '';
+    for (const item of json.output) {
+      if (!item || item.type !== 'message' || !Array.isArray(item.content)) continue;
+      for (const part of item.content) {
+        if (part && part.type === 'refusal' && part.refusal) return part.refusal;
+      }
+    }
+    return '';
+  }
+
+  // One OpenAI-compatible request via either Chat Completions (/chat/completions)
+  // or Responses API (/responses). Returns the assistant reply text.
+  async function openaiRequest(messages, omitTemp) {
+    const useResponses = S().openaiApi === 'responses';
+    const url = openaiUrl(useResponses ? '/responses' : '/chat/completions');
     const key = pickKey();
     const headers = { 'Content-Type': 'application/json' };
     if (key) headers.Authorization = 'Bearer ' + key;
-    const data = JSON.stringify({ model: S().model, temperature: S().temperature, stream: false, messages });
-    log('request', url, messages);
-    const res = await request({ method: 'POST', url, headers, data });
+
+    const sendTemp = !omitTemp && shouldSendTemperature();
+    let body;
+    if (useResponses) {
+      const sys = messages.find((m) => m.role === 'system');
+      const user = messages.find((m) => m.role === 'user');
+      body = {
+        model: S().model,
+        input: user ? user.content : '',
+        stream: false,
+        store: false,
+      };
+      if (sys && sys.content) body.instructions = sys.content;
+      if (S().reasoningEffort) body.reasoning = { effort: S().reasoningEffort };
+      if (sendTemp) body.temperature = Number(S().temperature);
+    } else {
+      body = { model: S().model, stream: false, messages };
+      if (sendTemp) body.temperature = Number(S().temperature);
+    }
+
+    log('request', url, body);
+    const res = await request({ method: 'POST', url, headers, data: JSON.stringify(body) });
     let json = null;
     try { json = JSON.parse(res.responseText); } catch (e) { /* handled below */ }
     if (res.status === 200) {
+      if (useResponses) {
+        if (json && json.error) {
+          const emsg = (typeof json.error === 'object' ? json.error.message : json.error) || 'response error';
+          throw new ApiError('server', 200, String(emsg));
+        }
+        const content = extractResponsesText(json);
+        if (typeof content === 'string') return content;
+        const refusal = extractResponsesRefusal(json);
+        if (refusal) throw new ApiError('parse', 200, 'refusal: ' + refusal.slice(0, 300));
+        if (json && json.status === 'incomplete' && json.incomplete_details && json.incomplete_details.reason) {
+          throw new ApiError('parse', 200, 'incomplete response: ' + json.incomplete_details.reason);
+        }
+        throw new ApiError('parse', 200, 'unexpected response: ' + String(res.responseText).slice(0, 300));
+      }
       const content = json && json.choices && json.choices[0] &&
         json.choices[0].message && json.choices[0].message.content;
       if (typeof content === 'string') return content;
@@ -319,6 +427,13 @@
     }
     const msg = (json && json.error && json.error.message) ||
       String(res.responseText).slice(0, 300) || ('HTTP ' + res.status);
+    // Reasoning models (e.g. gpt-5, o3, o4-mini) reject temperature with 400.
+    // Remember for this model and retry once without temperature.
+    if (sendTemp && isUnsupportedTempError(res.status, msg)) {
+      noTempModels.add(`${S().apiBaseUrl}|${S().openaiApi}|${S().model}`);
+      log('retrying without temperature for model', S().model);
+      return openaiRequest(messages, true);
+    }
     throw httpError(res, msg, true);
   }
 
@@ -333,19 +448,19 @@
   };
 
   const Engines = {
-    // OpenAI / compatible: marker-batched chat, falling back to one request per
-    // paragraph when the model mangles the %%N%% markers.
+    // OpenAI / compatible: marker-batched Chat Completions or Responses API,
+    // falling back to one request per paragraph when the model mangles markers.
     openai: {
       needsKey: true,
       packSize: () => S().batchSize,
       concurrency: () => S().maxConcurrent,
       async translate(texts) {
-        if (texts.length === 1) return [(await chat(Batcher.singleMessages(texts[0]))).trim()];
-        const content = await chat(Batcher.batchMessages(texts));
+        if (texts.length === 1) return [(await openaiRequest(Batcher.singleMessages(texts[0]))).trim()];
+        const content = await openaiRequest(Batcher.batchMessages(texts));
         const parsed = Batcher.parse(content, texts.length);
         if (parsed) return texts.map((_, i) => parsed.get(i + 1));
         warn('batch marker mismatch, falling back to per-paragraph. Raw reply:', content);
-        return Promise.all(texts.map((t) => chat(Batcher.singleMessages(t)).then((c) => c.trim())));
+        return Promise.all(texts.map((t) => openaiRequest(Batcher.singleMessages(t)).then((c) => c.trim())));
       },
     },
 
@@ -906,16 +1021,23 @@
 
   // Fields marked openaiOnly are hidden unless the OpenAI engine is selected
   // (Google/Microsoft are keyless and have no model/prompt/batch knobs).
+  // Fields marked responsesOnly are further restricted to OpenAI Responses API.
   const SETTING_FIELDS = [
     { key: 'engine', label: 'Translation engine', type: 'select', options: ENGINE_OPTIONS,
       hint: 'Google and Microsoft are free and need no key. OpenAI needs an API key (or a compatible server URL).' },
+    { key: 'openaiApi', label: 'OpenAI API format', type: 'select', options: OPENAI_API_OPTIONS, openaiOnly: true,
+      hint: 'Use Responses API for newer models (e.g. GPT-5, o3, o4-mini, Codex) or endpoints supporting /v1/responses.' },
     { key: 'apiBaseUrl', label: 'API Base URL', type: 'text', openaiOnly: true,
-      hint: 'OpenAI-compatible base, including /v1 (e.g. http://localhost:8787/v1)' },
+      hint: 'OpenAI-compatible base, including /v1 (e.g. https://api.openai.com/v1, http://localhost:8787/v1)' },
     { key: 'apiKeys', label: 'API Key(s)', type: 'password', openaiOnly: true,
       hint: 'Comma-separate multiple keys to rotate randomly' },
     { key: 'model', label: 'Model', type: 'text', openaiOnly: true },
+    { key: 'reasoningEffort', label: 'Reasoning effort', type: 'select', options: REASONING_EFFORT_OPTIONS,
+      openaiOnly: true, responsesOnly: true,
+      hint: 'Optional, for reasoning models. Leave as "Model default" for non-reasoning models.' },
     { key: 'targetLang', label: 'Target language', type: 'text', hint: 'BCP-47 code, e.g. zh-TW, en, ja' },
-    { key: 'temperature', label: 'Temperature', type: 'number', step: '0.1', min: '0', max: '2', openaiOnly: true },
+    { key: 'temperature', label: 'Temperature', type: 'number', step: '0.1', min: '0', max: '2', openaiOnly: true, optional: true,
+      hint: 'Leave blank for model default; automatically omitted for models that reject temperature.' },
     { key: 'batchSize', label: 'Batch size', type: 'number', min: '1', max: '50', openaiOnly: true,
       hint: 'Paragraphs per request; 1 disables batching' },
     { key: 'maxConcurrent', label: 'Max concurrent requests', type: 'number', min: '1', max: '8', openaiOnly: true,
@@ -1202,8 +1324,14 @@
       for (const f of SETTING_FIELDS) {
         const el = panel.querySelector('#f-' + f.key);
         if (f.type === 'checkbox') patch[f.key] = el.checked;
-        else if (f.type === 'number') patch[f.key] = parseFloat(el.value) || DEFAULTS[f.key];
-        else if (f.list) {
+        else if (f.type === 'number') {
+          const raw = el.value.trim();
+          if (f.optional && raw === '') patch[f.key] = '';
+          else {
+            const n = parseFloat(raw);
+            patch[f.key] = Number.isFinite(n) ? n : DEFAULTS[f.key];
+          }
+        } else if (f.list) {
           patch[f.key] = el.value.split('\n').map((s) => s.trim()).filter(Boolean);
         } else patch[f.key] = el.value;
       }
@@ -1233,15 +1361,20 @@
       panel = overlay;
       shadow.appendChild(overlay);
 
-      // OpenAI-only fields (key, model, prompts, …) show only for the OpenAI engine.
+      // OpenAI-only fields (key, model, prompts, …) show only for the OpenAI engine;
+      // Responses-only fields (reasoning effort) further require the Responses API format.
       const engineSelect = overlay.querySelector('#f-engine');
+      const apiSelect = overlay.querySelector('#f-openaiApi');
       const applyEngineVisibility = () => {
+        const isOpenAI = engineSelect.value === 'openai';
+        const isResponses = isOpenAI && apiSelect.value === 'responses';
         SETTING_FIELDS.forEach((f) => {
           const wrap = f.openaiOnly && overlay.querySelector(`.field[data-key="${f.key}"]`);
-          if (wrap) wrap.style.display = engineSelect.value === 'openai' ? '' : 'none';
+          if (wrap) wrap.style.display = (f.responsesOnly ? isResponses : isOpenAI) ? '' : 'none';
         });
       };
       engineSelect.addEventListener('change', applyEngineVisibility);
+      apiSelect.addEventListener('change', applyEngineVisibility);
       applyEngineVisibility();
 
       overlay.querySelector('#close').addEventListener('click', closeSettings);

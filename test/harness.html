@@ -21,17 +21,19 @@
 
 <script>
   // ---- GM_* shims (just enough for the userscript to run in a plain page) ----
+  const _baseSettings = {
+    engine: 'openai',
+    apiBaseUrl: 'http://localhost:8787/v1',
+    apiKeys: 'test',
+    batchSize: 4,
+    displayStyle: 'wavy',
+    idleDimSeconds: 1,
+    idleDimOpacity: 0.25,
+    debug: true,
+  };
+  const _override = new URLSearchParams(location.search).get('settings');
   const _store = {
-    'imtx:settings': JSON.stringify({
-      engine: 'openai',
-      apiBaseUrl: 'http://localhost:8787/v1',
-      apiKeys: 'test',
-      batchSize: 4,
-      displayStyle: 'wavy',
-      idleDimSeconds: 1,
-      idleDimOpacity: 0.25,
-      debug: true,
-    }),
+    'imtx:settings': JSON.stringify(Object.assign(_baseSettings, _override ? JSON.parse(_override) : {})),
   };
   window.__gmStore = _store; // exposed so the smoke test can inspect persisted settings
   window.GM_getValue = (k, d) => (k in _store ? _store[k] : d);

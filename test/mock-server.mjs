@@ -1,8 +1,10 @@
 // Zero-dependency OpenAI-compatible mock server for token-free testing.
+// Supports both Chat Completions (/v1/chat/completions) and Responses API (/v1/responses).
 //
 // Usage:
 //   node test/mock-server.mjs                 # normal mode, port 8787
 //   MODE=mismatch node test/mock-server.mjs   # drop one %%N%% marker (exercise fallback)
+//   MODE=notemp node test/mock-server.mjs     # 400 if request includes temperature (or model="mock-no-temp")
 //   MODE=429 node test/mock-server.mjs        # always rate-limited
 //   MODE=500 node test/mock-server.mjs        # always server error
 //   MODE=slow node test/mock-server.mjs       # 3s delay per request (spinner/concurrency)
@@ -29,14 +31,48 @@ function reply(res, status, obj) {
   res.end(JSON.stringify(obj));
 }
 
-function chatResponse(content) {
+function chatResponse(content, model) {
   return {
     id: 'chatcmpl-mock',
     object: 'chat.completion',
-    model: 'mock',
+    model: model || 'mock',
     choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
     usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
   };
+}
+
+function responsesPayload(content, model) {
+  return {
+    id: 'resp-mock',
+    object: 'response',
+    status: 'completed',
+    error: null,
+    model: model || 'mock',
+    output: [
+      { id: 'rs_mock', type: 'reasoning', summary: [] },
+      {
+        id: 'msg_mock',
+        type: 'message',
+        status: 'completed',
+        role: 'assistant',
+        content: [{ type: 'output_text', text: content, annotations: [] }],
+      },
+    ],
+    usage: { input_tokens: 0, output_tokens: 0, total_tokens: 0 },
+  };
+}
+
+function extractInputText(input) {
+  if (typeof input === 'string') return input;
+  if (Array.isArray(input)) {
+    const userMsg = [...input].reverse().find((m) => m && m.role === 'user');
+    if (!userMsg) return null;
+    if (typeof userMsg.content === 'string') return userMsg.content;
+    if (Array.isArray(userMsg.content)) {
+      return userMsg.content.map((p) => (p && typeof p.text === 'string' ? p.text : '')).join('');
+    }
+  }
+  return null;
 }
 
 // Translate by prefixing each segment with 【譯】 so output is visually distinct.
@@ -63,7 +99,9 @@ const server = http.createServer((req, res) => {
     res.writeHead(204, CORS);
     return res.end();
   }
-  if (req.method !== 'POST' || !req.url.endsWith('/chat/completions')) {
+  const isChat = req.url.endsWith('/chat/completions');
+  const isResponses = req.url.endsWith('/responses');
+  if (req.method !== 'POST' || (!isChat && !isResponses)) {
     return reply(res, 404, { error: { message: `no route: ${req.method} ${req.url}` } });
   }
   let body = '';
@@ -85,13 +123,29 @@ const server = http.createServer((req, res) => {
     } catch {
       return reply(res, 400, { error: { message: 'invalid JSON body' } });
     }
-    const userMsg = [...(payload.messages || [])].reverse().find((m) => m.role === 'user');
-    if (!userMsg) return reply(res, 400, { error: { message: 'no user message' } });
+    if ((MODE === 'notemp' || payload.model === 'mock-no-temp') && 'temperature' in payload) {
+      return reply(res, 400, {
+        error: { message: "Unsupported parameter: 'temperature' is not supported with this model." },
+      });
+    }
+
+    let userText;
+    if (isResponses) {
+      userText = extractInputText(payload.input);
+      if (typeof userText !== 'string') return reply(res, 400, { error: { message: 'no input text' } });
+    } else {
+      const userMsg = [...(payload.messages || [])].reverse().find((m) => m.role === 'user');
+      if (!userMsg) return reply(res, 400, { error: { message: 'no user message' } });
+      userText = userMsg.content;
+    }
 
     if (MODE === 'slow') await new Promise((r) => setTimeout(r, 3000));
-    const content = buildContent(userMsg.content);
-    console.log(`[mock] ${payload.model} | ${userMsg.content.length} chars in | mode=${MODE}`);
-    reply(res, 200, chatResponse(content));
+    const content = buildContent(userText);
+    const kind = isResponses ? 'responses' : 'chat';
+    console.log(`[mock] ${kind} | ${payload.model} | ${userText.length} chars in | mode=${MODE}`);
+    reply(res, 200, isResponses
+      ? responsesPayload(content, payload.model)
+      : chatResponse(content, payload.model));
   });
 });
 
